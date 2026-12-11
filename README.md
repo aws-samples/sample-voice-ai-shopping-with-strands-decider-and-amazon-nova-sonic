@@ -616,6 +616,7 @@ For any feedback, questions, or suggestions, use the [Issues tab](https://github
 
 - **v1.0.0**: Initial release with Strands Decider 2B on Amazon SageMaker AI, Amazon Nova 2.5 Sonic, Amazon Bedrock AgentCore (Runtime, Gateway, Memory), private Amazon OpenSearch Serverless vector search, and a generated catalog.
 - **v1.1.0**: Catalog search on words and product photos with Amazon Nova Multimodal Embeddings, replacing Amazon Titan Text Embeddings V2 (ADR-35); questions about the open item answered from its product record (ADR-37); pointing at a card by colour or a word in its name, with a question when two cards fit equally (ADR-38); change-of-mind fixes for the department and category (ADR-36); every question to the shopper spoken, and the Voice toggle removed (ADR-23).
+- **v1.2.0**: Automatic fallback for the decider endpoint with [SageMaker AI instance pools](https://docs.aws.amazon.com/sagemaker/latest/dg/realtime-endpoints-heterogeneous.html): it uses ml.g6.xlarge first and ml.g5.xlarge when ml.g6.xlarge has no capacity, at creation and at scale-out. `--decider-instance-type` takes a comma-separated priority list (default `g6.xlarge,g5.xlarge`), and `deploy-all.sh` checks each type's endpoint quota, leaves out types with a quota of 0, and checks `--decider-max-instances` against their combined quota.
 
 ## Authors
 
