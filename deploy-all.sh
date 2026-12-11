@@ -15,9 +15,11 @@
 #                     deploys keep the old value.
 #   --user-name <n>   Display name of that user (default AppUser).
 #   --skip-catalog    Skip loading the catalog (step 2).
-#   --decider-instance-type <t>
-#                     SageMaker instance type for the decider, without "ml."
-#                     (default g6.xlarge; g5.xlarge and g6e.xlarge also work).
+#   --decider-instance-type <t>[,<t>...]
+#                     SageMaker instance type for the decider, without "ml.", or a
+#                     comma-separated priority list for instance pools (default
+#                     g6.xlarge,g5.xlarge; g6e.xlarge also works). With a list, the
+#                     endpoint falls back to the next type when one has no capacity.
 #   --decider-max-instances <n>
 #                     Upper bound for decider endpoint auto-scaling (default 1).
 #                     Must not exceed your account's SageMaker quota
@@ -42,14 +44,14 @@ SKIP_CATALOG=false
 USER_EMAIL=""
 USER_NAME=""
 DECIDER_MAX_INSTANCES=1
-DECIDER_INSTANCE_TYPE=g6.xlarge
+DECIDER_INSTANCE_TYPE=g6.xlarge,g5.xlarge
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-catalog) SKIP_CATALOG=true; shift ;;
     --user-email) USER_EMAIL="${2:?--user-email needs a value}"; shift 2 ;;
     --user-name) USER_NAME="${2:?--user-name needs a value}"; shift 2 ;;
     --decider-max-instances) DECIDER_MAX_INSTANCES="${2:?--decider-max-instances needs a value}"; shift 2 ;;
-    --decider-instance-type) DECIDER_INSTANCE_TYPE="${2:?--decider-instance-type needs a value}"; DECIDER_INSTANCE_TYPE="${DECIDER_INSTANCE_TYPE#ml.}"; shift 2 ;;
+    --decider-instance-type) DECIDER_INSTANCE_TYPE="${2:?--decider-instance-type needs a value}"; DECIDER_INSTANCE_TYPE="${DECIDER_INSTANCE_TYPE//ml./}"; DECIDER_INSTANCE_TYPE="${DECIDER_INSTANCE_TYPE// /}"; shift 2 ;;
     *) echo "Unknown flag: $1" >&2; exit 1 ;;
   esac
 done
@@ -82,33 +84,49 @@ if ! [[ "${DECIDER_MAX_INSTANCES}" =~ ^[1-9][0-9]*$ ]]; then
   exit 1
 fi
 # The quota caps how far auto-scaling can actually go: fail now rather than at scale-out time.
-QUOTA_NAME="ml.${DECIDER_INSTANCE_TYPE} for endpoint usage"
-# Quota codes of the instance types this sample supports (one fast lookup); any other
-# type is found by name in the full listing, which takes about 2 minutes.
-case "${DECIDER_INSTANCE_TYPE}" in
-  g5.xlarge) QUOTA_CODE=L-1928E07B ;;
-  g6.xlarge) QUOTA_CODE=L-D470D954 ;;
-  g6e.xlarge) QUOTA_CODE=L-B0729CB4 ;;
-  *) QUOTA_CODE="" ;;
-esac
-if [[ -n "${QUOTA_CODE}" ]]; then
-  DECIDER_QUOTA="$(aws service-quotas get-service-quota --service-code sagemaker --quota-code "${QUOTA_CODE}" \
-    --query 'Quota.Value' --output text 2>/dev/null || true)"
-else
-  DECIDER_QUOTA="$(aws service-quotas list-service-quotas --service-code sagemaker --query 'Quotas[].[QuotaName,Value]' \
-    --output text 2>/dev/null | awk -F'\t' -v name="${QUOTA_NAME}" '$1 == name { print $2 }' || true)"
-fi
-[[ -n "${DECIDER_QUOTA}" ]] || DECIDER_QUOTA=unknown
-if [[ "${DECIDER_QUOTA}" == "0.0" ]]; then
-  echo "❌ Your account has no SageMaker quota for \"${QUOTA_NAME}\". Request one in Service Quotas, or pick another --decider-instance-type." >&2
+# Each type in the list has its own quota. A type with a quota of 0 is dropped from the pool
+# (with a warning); if none is left, stop. Auto-scaling can use every pool, so the cap is the sum.
+quota_for() {
+  local type="$1" code="" value=""
+  # Quota codes of the instance types this sample supports (one fast lookup); any other
+  # type is found by name in the full listing, which takes about 2 minutes.
+  case "${type}" in
+    g5.xlarge) code=L-1928E07B ;;
+    g6.xlarge) code=L-D470D954 ;;
+    g6e.xlarge) code=L-B0729CB4 ;;
+  esac
+  if [[ -n "${code}" ]]; then
+    value="$(aws service-quotas get-service-quota --service-code sagemaker --quota-code "${code}" \
+      --query 'Quota.Value' --output text 2>/dev/null || true)"
+  else
+    value="$(aws service-quotas list-service-quotas --service-code sagemaker --query 'Quotas[].[QuotaName,Value]' \
+      --output text 2>/dev/null | awk -F'\t' -v name="ml.${type} for endpoint usage" '$1 == name { print $2 }' || true)"
+  fi
+  echo "${value:-unknown}"
+}
+IFS=',' read -r -a REQUESTED_TYPES <<< "${DECIDER_INSTANCE_TYPE}"
+USABLE_TYPES=()
+QUOTA_TOTAL=0
+QUOTA_KNOWN=true
+for type in "${REQUESTED_TYPES[@]}"; do
+  quota="$(quota_for "${type}")"
+  if [[ "${quota}" == "0.0" ]]; then
+    echo "⚠️  No SageMaker quota for \"ml.${type} for endpoint usage\"; leaving ${type} out of the decider's instance pool." >&2
+    continue
+  fi
+  USABLE_TYPES+=("${type}")
+  if [[ "${quota}" == "unknown" ]]; then QUOTA_KNOWN=false; else QUOTA_TOTAL=$(( QUOTA_TOTAL + ${quota%.*} )); fi
+done
+if (( ${#USABLE_TYPES[@]} == 0 )); then
+  echo "❌ Your account has no SageMaker endpoint quota for any of: ${DECIDER_INSTANCE_TYPE}. Request one in Service Quotas, or pick another --decider-instance-type." >&2
   exit 1
 fi
-if [[ "${DECIDER_QUOTA}" != "unknown" ]] && (( DECIDER_MAX_INSTANCES > ${DECIDER_QUOTA%.*} )); then
-  echo "❌ --decider-max-instances ${DECIDER_MAX_INSTANCES} exceeds your quota of ${DECIDER_QUOTA%.*} for" >&2
-  echo "   \"${QUOTA_NAME}\". Request an increase in Service Quotas (SageMaker) first." >&2
+DECIDER_INSTANCE_TYPE="$(IFS=','; echo "${USABLE_TYPES[*]}")"
+if [[ "${QUOTA_KNOWN}" == true ]] && (( DECIDER_MAX_INSTANCES > QUOTA_TOTAL )); then
+  echo "❌ --decider-max-instances ${DECIDER_MAX_INSTANCES} exceeds your combined endpoint quota of ${QUOTA_TOTAL} for" >&2
+  echo "   ${DECIDER_INSTANCE_TYPE}. Request an increase in Service Quotas (SageMaker) first." >&2
   exit 1
 fi
-
 ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
 
 echo "=== 0: VoiceShop-CDKToolkit (a CDK bootstrap for this project only, so cleanup can remove every asset) ==="
@@ -128,7 +146,7 @@ decider_chain() {
   "${REPO_ROOT}/codebuild-scripts/build-image.sh" VoiceShop-DeciderModelUpload 20
   echo "=== D3: Decider image (CodeBuild; skipped when this container version is already in ECR) ==="
   "${REPO_ROOT}/codebuild-scripts/build-image.sh" VoiceShop-DeciderBuild 30
-  echo "=== D4: VoiceShop-DeciderEndpointStack (SageMaker endpoint on ml.${DECIDER_INSTANCE_TYPE}, auto-scaling 1-${DECIDER_MAX_INSTANCES}; creation takes ~15 minutes) ==="
+  echo "=== D4: VoiceShop-DeciderEndpointStack (SageMaker endpoint on ${DECIDER_INSTANCE_TYPE} in priority order, auto-scaling 1-${DECIDER_MAX_INSTANCES}; creation takes ~15 minutes) ==="
   ( cd "${DECIDER_CDK_DIR}" && npx cdk deploy VoiceShop-DeciderEndpointStack --require-approval never \
       --context deciderMaxInstances="${DECIDER_MAX_INSTANCES}" --context deciderInstanceType="${DECIDER_INSTANCE_TYPE}" \
       --outputs-file cdk-outputs/decider.json )
@@ -204,6 +222,6 @@ rm -rf "${PREWARM_VENV}"
 echo ""
 echo "✅ Deploy complete. Open ${FRONTEND_URL} and sign in as AppUser (the temporary"
 echo "   password is in the Cognito invitation email sent to --user-email)."
-echo "   GPU cost reminder: the decider endpoint keeps at least one ml.${DECIDER_INSTANCE_TYPE} running"
+echo "   GPU cost reminder: the decider endpoint keeps at least one GPU instance (${DECIDER_INSTANCE_TYPE}) running"
 echo "   (ml.g6.xlarge: about \$1.13/hour on-demand in us-east-1) for as long as it is deployed. Run"
 echo "   cleanup-all.sh when you are done testing or recording."

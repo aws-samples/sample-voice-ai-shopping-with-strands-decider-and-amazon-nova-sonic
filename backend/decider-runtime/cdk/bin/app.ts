@@ -34,6 +34,12 @@ const maxInstances = Number(app.node.tryGetContext('deciderMaxInstances'));
 if (!Number.isInteger(minInstances) || minInstances < 1 || !Number.isInteger(maxInstances) || maxInstances < minInstances) {
   throw new Error(`deciderMinInstances (${minInstances}) must be >= 1 and <= deciderMaxInstances (${maxInstances})`);
 }
+// One type, or a comma-separated priority list for SageMaker AI instance pools (1 to 5 types).
+const instanceTypes = String(app.node.tryGetContext('deciderInstanceType') || 'g6.xlarge,g5.xlarge')
+  .split(',').map((t) => t.trim().replace(/^ml\./, '')).filter(Boolean);
+if (instanceTypes.length < 1 || instanceTypes.length > 5 || new Set(instanceTypes).size !== instanceTypes.length) {
+  throw new Error(`deciderInstanceType must list 1 to 5 distinct instance types, got "${instanceTypes.join(',')}"`);
+}
 
 const endpoint = new DeciderEndpointStack(app, 'VoiceShop-DeciderEndpointStack', {
   env,
@@ -41,7 +47,7 @@ const endpoint = new DeciderEndpointStack(app, 'VoiceShop-DeciderEndpointStack',
   repository: infra.repository,
   modelBucket: infra.modelBucket,
   imageTag: app.node.tryGetContext('deciderImageTag') || deciderImageTag(path.join(__dirname, '../../container')),
-  instanceType: app.node.tryGetContext('deciderInstanceType') || 'g6.xlarge',
+  instanceTypes,
   minInstances,
   maxInstances,
   invocationsPerInstanceTarget: Number(app.node.tryGetContext('deciderInvocationsPerInstanceTarget') || 120),
