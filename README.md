@@ -48,7 +48,7 @@ The architecture is split into six sections:
 - the **Amazon ECR** repository;
 - a CodeBuild job that copies the Strands Decider 2B weights once into Amazon S3, from the `amazon` organization on Hugging Face at a pinned commit (the Qwen3.5-2B base model from `Qwen`, also pinned); the endpoint never reaches Hugging Face;
 - a CodeBuild job that builds the inference container on an AWS Deep Learning Containers base image;
-- the **Amazon SageMaker AI** real-time endpoint `voiceshop-decider`: ml.g6.xlarge (NVIDIA L4) by default, auto-scaling, with network isolation.
+- the **Amazon SageMaker AI** real-time endpoint `voiceshop-decider`: ml.g6.xlarge (NVIDIA L4) by default, with ml.g5.xlarge (NVIDIA A10G) as a fallback through [instance pools](https://docs.aws.amazon.com/sagemaker/latest/dg/realtime-endpoints-heterogeneous.html), auto-scaling, with network isolation.
 
 **Section D: AgentCore Gateway.** A CDK stack creates the **Amazon Bedrock AgentCore Gateway** with MCP and IAM authentication. It exposes five Lambda functions as tools: `search_catalog`, `get_product_detail`, `add_to_cart`, `remove_from_cart` and `place_order`.
 
@@ -119,7 +119,7 @@ The following table shows a sample monthly cost breakdown for the default parame
 | | **Estimated Total** | **~$1,091.95** |
 
 **Notes:**
-- The decider endpoint is about 75% of the total. ml.g6.xlarge is the smallest full-GPU G6 instance SageMaker AI offers for a real-time endpoint. The fallback ml.g5.xlarge (`--decider-instance-type g5.xlarge`, $1.408/hour) costs about $1,028 per month instead of $822, with the same answers and latency in our tests.
+- The decider endpoint is about 75% of the total. ml.g6.xlarge is the smallest full-GPU G6 instance SageMaker AI offers for a real-time endpoint. When ml.g6.xlarge has no capacity, the endpoint falls back to ml.g5.xlarge ($1.408/hour), which costs about $1,028 per month instead of $822, with the same answers and latency in our tests.
 - Usage-based costs are small: about $78 of the total for 3,000 sessions, mostly Nova 2.5 Sonic and AgentCore Runtime memory time.
 - Speech output covers only the questions to the shopper and answers about the open item. Longer sessions raise the Nova 2.5 Sonic and AgentCore Runtime costs.
 - Each deploy also runs AWS CodeBuild jobs for the image builds and the catalog load (a few dollars per fresh deploy).
@@ -154,7 +154,7 @@ Install the following tools before deployment:
   - create AWS CodeBuild projects, Amazon Cognito user pools and identity pools, and AWS Amplify apps.
 - Amazon Bedrock model access for **Amazon Nova 2.5 Sonic** and **Amazon Nova Multimodal Embeddings**. Request access in the [Amazon Bedrock console](https://console.aws.amazon.com/bedrock/) if it is not already enabled. Anthropic Claude and Stability AI models are needed only to regenerate the catalog ([generator](backend/catalog-data/README.md#generator)).
 - Room for **one more VPC** in the Region: VoiceShop creates its own VPC, and the default quota "VPCs per Region" is 5. Check it in Service Quotas (Amazon VPC) and request an increase if the account already has 5.
-- Amazon SageMaker AI quota **"ml.g6.xlarge for endpoint usage"** of at least `--decider-max-instances` (default 1). Find it in [Service Quotas](https://console.aws.amazon.com/servicequotas/). For another `--decider-instance-type`, you need that type's quota instead. New accounts often start at 0. `deploy-all.sh` checks the quota before it deploys anything.
+- Amazon SageMaker AI quota **"ml.g6.xlarge for endpoint usage"**, **"ml.g5.xlarge for endpoint usage"**, or both, adding up to at least `--decider-max-instances` (default 1). Find them in [Service Quotas](https://console.aws.amazon.com/servicequotas/). For other `--decider-instance-type` values, you need those types' quotas instead. New accounts often start at 0. `deploy-all.sh` checks the quotas before it deploys anything and leaves out of the pool any type whose quota is 0.
 
 ### AWS CDK bootstrap
 
@@ -191,7 +191,7 @@ chmod +x deploy-all.sh cleanup-all.sh codebuild-scripts/build-image.sh
 
 **Optional parameters:**
 - `--user-name`: display name of the demo user (default `AppUser`). The sign-in username is always `AppUser`.
-- `--decider-instance-type`: the decider GPU instance, without `ml.` (default `g6.xlarge`; `g5.xlarge` and `g6e.xlarge` also work). To change the type of a deployed endpoint, see [Known issues](#known-issues).
+- `--decider-instance-type`: the decider GPU instance type, without `ml.`, or a comma-separated priority list (default `g6.xlarge,g5.xlarge`; `g6e.xlarge` also works). With a list, the endpoint uses [SageMaker AI instance pools](https://docs.aws.amazon.com/sagemaker/latest/dg/realtime-endpoints-heterogeneous.html) and falls back to the next type when one has no capacity, at creation and at scale-out. A single type gives a plain one-type endpoint. To change the types of a deployed endpoint, see [Known issues](#known-issues).
 - `--decider-max-instances`: the upper bound for decider auto-scaling (default 1). It must not exceed your quota.
 - `--skip-catalog`: skip loading the catalog.
 
@@ -265,7 +265,7 @@ Follow these steps to deploy each component individually. Deploy in the order li
    npx cdk deploy VoiceShop-DeciderEndpointStack --require-approval never --outputs-file cdk-outputs/decider.json
    cd ../../..
    ```
-   To use another instance type or allow scaling, add `--context deciderInstanceType=g6.xlarge --context deciderMaxInstances=2` to both `cdk deploy` commands.
+   To use other instance types or allow scaling, add, for example, `--context deciderInstanceType=g6.xlarge,g5.xlarge --context deciderMaxInstances=2` to both `cdk deploy` commands.
 
 6. Deploy the AgentCore Gateway. This creates the MCP gateway with the five Lambda tools:
    ```bash
@@ -539,8 +539,8 @@ Strands Decider weights are licensed under Apache-2.0. Every product, brand, des
 - **The first request after a deploy is slow.** The first decider request can take several seconds while the GPU kernels compile, even after the pre-warm. Say one or two sentences before a demo.
 - **The mic does not open by itself for a yes/no question.** It opens automatically only after the browser has allowed the microphone for this site. Each new Amplify URL is a new site: click the mic once and allow it.
 - **No mic audio with a Bluetooth headset on macOS.** The browser may receive silence until the device is selected again. Re-select the headset as the input in the system sound settings or the browser, or use the built-in microphone.
-- **"InsufficientInstanceCapacity" when the endpoint is created.** AWS has no free GPUs of that type in the Region at the moment. Re-run with another type, for example `--decider-instance-type g5.xlarge`, or retry later.
-- **Changing `--decider-instance-type` on a deployed endpoint fails** with "must be deregistered as scalable targets with Application Auto Scaling before they can ... have their instance type updated". SageMaker does not change the instance type of an endpoint that has auto-scaling. Delete the endpoint stack first, then deploy with the new type: `cd backend/decider-runtime/cdk && npx cdk destroy VoiceShop-DeciderEndpointStack --force`, then `./deploy-all.sh --decider-instance-type <type>`. The decider is down for about 11 minutes.
+- **"InsufficientInstanceCapacity" when the endpoint is created.** None of the instance types in the pool had free GPUs in the Region within 30 minutes. Add another type to the list, for example `--decider-instance-type g6.xlarge,g5.xlarge,g6e.xlarge`, or retry later.
+- **Changing `--decider-instance-type` on a deployed endpoint fails**, including the first deploy after moving from one type to the instance-pool default, with "must be deregistered as scalable targets with Application Auto Scaling before they can ... have their instance type updated". SageMaker does not change the instance type of an endpoint that has auto-scaling. Delete the endpoint stack first, then deploy with the new type: `cd backend/decider-runtime/cdk && npx cdk destroy VoiceShop-DeciderEndpointStack --force`, then `./deploy-all.sh --decider-instance-type <type>`. The decider is down for about 11 minutes.
 - **A step seems to hang for many minutes on a Mac.** The computer went to sleep. The scripts keep a Mac awake with `caffeinate`, but closing the lid on battery still sleeps it, so keep it open or on power.
 - **Credentials expire during a long run.** Use a profile that refreshes itself (IAM Identity Center or `credential_process`), and re-run the script. It continues where stacks are already deployed.
 - **The frontend says config values are missing.** The backend stacks are not deployed yet. Run `deploy-all.sh`.

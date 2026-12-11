@@ -17,7 +17,8 @@ export interface DeciderEndpointStackProps extends cdk.StackProps {
   readonly repository: ecr.IRepository;
   readonly modelBucket: s3.IBucket;
   readonly imageTag: string;
-  readonly instanceType: string;
+  /** Instance types without the ml. prefix, in priority order. More than one uses SageMaker AI instance pools. */
+  readonly instanceTypes: string[];
   readonly minInstances: number;
   readonly maxInstances: number;
   /** Target InvokeEndpoint calls per instance per minute for auto-scaling. */
@@ -89,7 +90,15 @@ export class DeciderEndpointStack extends cdk.Stack {
       productionVariants: [{
         variantName: VARIANT_NAME,
         modelName: model.attrModelName,
-        instanceType: `ml.${props.instanceType}`,
+        // One type: a plain variant. Several: instance pools, provisioned in priority order, falling back
+        // to the next type on InsufficientInstanceCapacity at creation and at scale-out (scale-in removes
+        // the lowest-priority instances first).
+        ...(props.instanceTypes.length === 1
+          ? { instanceType: `ml.${props.instanceTypes[0]}` }
+          : {
+              instancePools: props.instanceTypes.map((t, i) => ({ instanceType: `ml.${t}`, priority: i + 1 })),
+              variantInstanceProvisionTimeoutInSeconds: 1800,
+            }),
         initialInstanceCount: props.minInstances,
         // The default GPU host image has NVIDIA driver 470 (CUDA 11.4): torch's CUDA 12.6
         // libraries refused it ("driver too old", 2026-10-21). This one has driver 550 and
