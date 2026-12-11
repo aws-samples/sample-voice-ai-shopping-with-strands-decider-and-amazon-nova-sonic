@@ -155,6 +155,14 @@ Install the following tools before deployment:
 - Amazon Bedrock model access for **Amazon Nova 2.5 Sonic** and **Amazon Nova Multimodal Embeddings**. Request access in the [Amazon Bedrock console](https://console.aws.amazon.com/bedrock/) if it is not already enabled. Anthropic Claude and Stability AI models are needed only to regenerate the catalog ([generator](backend/catalog-data/README.md#generator)).
 - Room for **one more VPC** in the Region: VoiceShop creates its own VPC, and the default quota "VPCs per Region" is 5. Check it in Service Quotas (Amazon VPC) and request an increase if the account already has 5.
 - Amazon SageMaker AI quota **"ml.g6.xlarge for endpoint usage"**, **"ml.g5.xlarge for endpoint usage"**, or both, adding up to at least `--decider-max-instances` (default 1). Find them in [Service Quotas](https://console.aws.amazon.com/servicequotas/). For other `--decider-instance-type` values, you need those types' quotas instead. New accounts often start at 0. `deploy-all.sh` checks the quotas before it deploys anything and leaves out of the pool any type whose quota is 0.
+- To check your endpoint quotas for both instance types before you deploy, run this command. Each value must be at least 1, and together they must reach `--decider-max-instances`.
+
+```bash
+aws service-quotas list-service-quotas --service-code sagemaker --region us-east-1 \
+  --query "Quotas[?QuotaName=='ml.g6.xlarge for endpoint usage' || QuotaName=='ml.g5.xlarge for endpoint usage'].[QuotaName,Value]" --output table
+```
+
+
 
 ### AWS CDK bootstrap
 
@@ -616,7 +624,7 @@ For any feedback, questions, or suggestions, use the [Issues tab](https://github
 
 - **v1.0.0**: Initial release with Strands Decider 2B on Amazon SageMaker AI, Amazon Nova 2.5 Sonic, Amazon Bedrock AgentCore (Runtime, Gateway, Memory), private Amazon OpenSearch Serverless vector search, and a generated catalog.
 - **v1.1.0**: Catalog search on words and product photos with Amazon Nova Multimodal Embeddings, replacing Amazon Titan Text Embeddings V2 (ADR-35); questions about the open item answered from its product record (ADR-37); pointing at a card by colour or a word in its name, with a question when two cards fit equally (ADR-38); change-of-mind fixes for the department and category (ADR-36); every question to the shopper spoken, and the Voice toggle removed (ADR-23).
-- **v1.2.0**: Automatic fallback for the decider endpoint with [SageMaker AI instance pools](https://docs.aws.amazon.com/sagemaker/latest/dg/realtime-endpoints-heterogeneous.html): it uses ml.g6.xlarge first and ml.g5.xlarge when ml.g6.xlarge has no capacity, at creation and at scale-out. `--decider-instance-type` takes a comma-separated priority list (default `g6.xlarge,g5.xlarge`), and `deploy-all.sh` checks each type's endpoint quota, leaves out types with a quota of 0, and checks `--decider-max-instances` against their combined quota.
+- **v1.2.0**: Automatic fallback for the decider endpoint with [SageMaker AI instance pools](https://docs.aws.amazon.com/sagemaker/latest/dg/realtime-endpoints-heterogeneous.html): it uses ml.g6.xlarge first and ml.g5.xlarge when ml.g6.xlarge has no capacity, at creation and at scale-out. `--decider-instance-type` takes a comma-separated priority list (default `g6.xlarge,g5.xlarge`), and `deploy-all.sh` checks each type's endpoint quota, leaves out types with a quota of 0, and checks `--decider-max-instances` against their combined quota. 
 
 ## Authors
 
